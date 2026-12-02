@@ -102,6 +102,14 @@ data class AppInfo(
     val isWorkApp: Boolean = false
 )
 
+data class LaunchStat(
+    val label: String,
+    val isWorkApp: Boolean,
+    val count: Int,
+    val lastLaunched: Long?,
+    val available: Boolean
+)
+
 class AppLauncherViewModel : ViewModel() {
 
     private val _searchText = MutableStateFlow("")
@@ -354,6 +362,30 @@ class AppLauncherViewModel : ViewModel() {
 
     // Launch counts keyed by "package|isWorkApp", persisted as "key=count,..."
     private val launchCounts = mutableMapOf<String, Int>()
+    // When each app was last counted, epoch millis, persisted as "key=millis,..."
+    private val lastLaunchTimes = mutableMapOf<String, Long>()
+
+    private val _launchStats = MutableStateFlow<List<LaunchStat>>(emptyList())
+    val launchStats: StateFlow<List<LaunchStat>> = _launchStats.asStateFlow()
+
+    private fun parseKeyValues(raw: String?): List<Pair<String, String>> =
+        raw?.split(",")
+            ?.mapNotNull { entry ->
+                val key = entry.substringBeforeLast("=", "")
+                val value = entry.substringAfterLast("=", "")
+                if (key.isNotEmpty() && value.isNotEmpty()) key to value else null
+            }
+            ?: emptyList()
+
+    fun resetLaunchCounts() {
+        launchCounts.clear()
+        lastLaunchTimes.clear()
+        sharedPrefs.edit {
+            remove("launch_counts")
+            remove("launch_last")
+        }
+        updateFrequentApps()
+    }
 
     private fun loadFrequentAppsEnabled() {
         _frequentAppsEnabled.value = sharedPrefs.getBoolean("frequent_apps_enabled", false)
@@ -366,22 +398,34 @@ class AppLauncherViewModel : ViewModel() {
 
     private fun loadLaunchCounts() {
         launchCounts.clear()
-        sharedPrefs.getString("launch_counts", null)
-            ?.split(",")
-            ?.forEach { entry ->
-                val key = entry.substringBeforeLast("=", "")
-                val count = entry.substringAfterLast("=", "").toIntOrNull()
-                if (key.isNotEmpty() && count != null) launchCounts[key] = count
-            }
+        lastLaunchTimes.clear()
+        parseKeyValues(sharedPrefs.getString("launch_counts", null)).forEach { (key, value) ->
+            value.toIntOrNull()?.let { launchCounts[key] = it }
+        }
+        parseKeyValues(sharedPrefs.getString("launch_last", null)).forEach { (key, value) ->
+            value.toLongOrNull()?.let { lastLaunchTimes[key] = it }
+        }
         updateFrequentApps()
     }
 
     private fun updateFrequentApps() {
         val apps = _allApps.value
-        _frequentApps.value = launchCounts.entries
-            .sortedByDescending { it.value }
+        val sorted = launchCounts.entries.sortedByDescending { it.value }
+        _frequentApps.value = sorted
             .mapNotNull { (key, _) -> apps.find { "${it.packageName}|${it.isWorkApp}" == key } }
             .take(MAX_FREQUENT_APPS)
+        // Every tracked app, including ones the launcher can't currently see
+        // (uninstalled, or work apps while the work profile is paused)
+        _launchStats.value = sorted.map { (key, count) ->
+            val app = apps.find { "${it.packageName}|${it.isWorkApp}" == key }
+            LaunchStat(
+                label = app?.appName ?: key.substringBeforeLast("|"),
+                isWorkApp = key.substringAfterLast("|") == "true",
+                count = count,
+                lastLaunched = lastLaunchTimes[key],
+                available = app != null
+            )
+        }
     }
 
     private fun recordAppLaunch(packageName: String, userHandle: UserHandle?) {
@@ -392,8 +436,10 @@ class AppLauncherViewModel : ViewModel() {
 
         val key = "${app.packageName}|${app.isWorkApp}"
         launchCounts[key] = (launchCounts[key] ?: 0) + 1
+        lastLaunchTimes[key] = System.currentTimeMillis()
         sharedPrefs.edit {
             putString("launch_counts", launchCounts.entries.joinToString(",") { "${it.key}=${it.value}" })
+            putString("launch_last", lastLaunchTimes.entries.joinToString(",") { "${it.key}=${it.value}" })
         }
         updateFrequentApps()
     }
@@ -1298,6 +1344,81 @@ fun SettingsScreen(viewModel: AppLauncherViewModel) {
                         uncheckedTrackColor = Color.White.copy(alpha = 0.3f)
                     )
                 )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // Launch counts behind Frequent Apps, so the tracking can be checked
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                val launchStats by viewModel.launchStats.collectAsState()
+                Text(
+                    "Launch Counts",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    "Launches counted from search and the Frequent Apps row while Frequent Apps is on. Opens from notifications, the app switcher, or gestures aren't counted.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                if (launchStats.isEmpty()) {
+                    Text(
+                        "No launches counted yet",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                } else {
+                    val now = System.currentTimeMillis()
+                    launchStats.forEach { stat ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stat.label + if (stat.isWorkApp) " (Work)" else "",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White.copy(alpha = if (stat.available) 1f else 0.5f)
+                                )
+                                val lastLaunched = stat.lastLaunched?.let {
+                                    "last counted " + android.text.format.DateUtils.getRelativeTimeSpanString(
+                                        it, now, android.text.format.DateUtils.MINUTE_IN_MILLIS
+                                    )
+                                }
+                                val detail = listOfNotNull(
+                                    lastLaunched,
+                                    if (!stat.available) "not found on this device right now" else null
+                                ).joinToString(" · ")
+                                if (detail.isNotEmpty()) {
+                                    Text(
+                                        text = detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.5f)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "${stat.count}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(onClick = { viewModel.resetLaunchCounts() }) {
+                        Text("Reset Counts")
+                    }
+                }
             }
         }
 
